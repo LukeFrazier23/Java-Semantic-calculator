@@ -1,4 +1,3 @@
-
 //byte file import
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -25,8 +24,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 
 public class sem_calc {
-    // public static String MODEL_DIR =
-    
     public static String MODEL_DIR = Path.of(System.getProperty("user.home"), ".sem_calc", "qwen2.5-1.5b").toString();
 
     public static int VOCAB_SIZE = 151936;
@@ -584,66 +581,97 @@ public class sem_calc {
         }
     }
 
-
-// huggingface
+    // huggingface
     public static void ensureModelFiles() throws Exception {
         Path dir = Path.of(MODEL_DIR);
         Files.createDirectories(dir);
 
         Path vocabPath = dir.resolve("vocab.txt");
         Path embPath = dir.resolve("embeddings.bin");
+        long expectedEmbBytes = (long) VOCAB_SIZE * HIDDEN_DIM * 4L;
 
         String baseUrl = "https://huggingface.co/LukeFrazier23/semantic-calculator-embeddings/resolve/main";
 
-        if (!Files.exists(vocabPath)) {
+        if (!Files.exists(vocabPath) || Files.size(vocabPath) == 0) {
+            Files.deleteIfExists(vocabPath);
             downloadFile(baseUrl + "/vocab.txt", vocabPath);
         }
-        if (!Files.exists(embPath)) {
+        if (!Files.exists(embPath) || Files.size(embPath) != expectedEmbBytes) {
+            Files.deleteIfExists(embPath);
             downloadFile(baseUrl + "/embeddings.bin", embPath);
         }
     }
 
-        private static void downloadFile(String url, Path dest) throws Exception {
+    private static void downloadFile(String url, Path dest) throws Exception {
         System.out.println("Downloading " + dest.getFileName() + "...");
         HttpClient client = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .build();
-
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
-        if (response.statusCode() != 200) {
-            throw new RuntimeException("Failed to download " + url + " (HTTP " + response.statusCode() + ")");
-        }
-
         Path tempFile = dest.resolveSibling(dest.getFileName() + ".part");
-        long totalBytes = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+        int maxRetries = 5;
 
-        try (InputStream in = response.body();
-                OutputStream out = Files.newOutputStream(tempFile)) {
-            byte[] buffer = new byte[65536];
-            long downloaded = 0;
-            int bytesRead;
-            int lastPercent = -1;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                long existingBytes = Files.exists(tempFile) ? Files.size(tempFile) : 0L;
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder().uri(URI.create(url));
+                if (existingBytes > 0) {
+                    reqBuilder.header("Range", "bytes=" + existingBytes + "-");
+                }
 
-            while ((bytesRead = in.read(buffer)) != -1) {
-                out.write(buffer, 0, bytesRead);
-                downloaded += bytesRead;
-                if (totalBytes > 0) {
-                    int percent = (int) ((downloaded * 100) / totalBytes);
-                    if (percent != lastPercent && percent % 10 == 0) {
-                        System.out.println("  " + percent + "% (" + (downloaded / 1_048_576) + " MB)");
-                        lastPercent = percent;
+                HttpResponse<InputStream> response = client.send(
+                        reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+
+                int status = response.statusCode();
+                if (status != 200 && status != 206) {
+                    throw new RuntimeException("Failed to download " + url + " (HTTP " + status + ")");
+                }
+
+                boolean resuming = (status == 206);
+                long downloaded = resuming ? existingBytes : 0L;
+                long contentLen = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                long totalBytes = (contentLen > 0) ? (downloaded + contentLen) : -1L;
+
+                java.nio.file.OpenOption[] openOpts = resuming
+                        ? new java.nio.file.OpenOption[] {
+                                java.nio.file.StandardOpenOption.CREATE,
+                                java.nio.file.StandardOpenOption.APPEND }
+                        : new java.nio.file.OpenOption[] {
+                                java.nio.file.StandardOpenOption.CREATE,
+                                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING };
+
+                try (InputStream in = response.body();
+                        OutputStream out = Files.newOutputStream(tempFile, openOpts)) {
+                    byte[] buffer = new byte[65536];
+                    int bytesRead;
+                    int lastPercent = -1;
+
+                    while ((bytesRead = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, bytesRead);
+                        downloaded += bytesRead;
+                        if (totalBytes > 0) {
+                            int percent = (int) ((downloaded * 100) / totalBytes);
+                            if (percent != lastPercent && percent % 10 == 0) {
+                                System.out.println("  " + percent + "% (" + (downloaded / 1_048_576) + " MB)");
+                                lastPercent = percent;
+                            }
+                        }
                     }
                 }
+
+                Files.move(tempFile, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                System.out.println("Saved " + dest.getFileName());
+                return;
+
+            } catch (java.io.IOException e) {
+                if (attempt == maxRetries) {
+                    throw e;
+                }
+                System.out.println("Connection dropped, retrying (" + attempt + "/" + maxRetries + ")...");
+                Thread.sleep(2000);
             }
         }
-
-        Files.move(tempFile, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        System.out.println("Saved " + dest.getFileName());
     }
-
 
 }
